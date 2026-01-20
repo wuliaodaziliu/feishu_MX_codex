@@ -137,6 +137,7 @@ function createPtyProcess(commandLine, cwd, env) {
     rows: 30,
     cwd: cwd || process.cwd(),
     env: { ...process.env, ...env },
+    handleFlowControl: false,
   });
 }
 
@@ -264,9 +265,30 @@ async function main() {
 
   if (mode === "tui") {
     child = createPtyProcess(commandLine, workingDir, config.env);
+
+    // 处理光标位置查询
+    let cursorQueryBuffer = "";
     child.onData((data) => {
+      // 调试：记录接收到的数据
+      if (debugLogs) {
+        console.log(`[bridge] DEBUG: Received data from Codex:`, JSON.stringify(data));
+        console.log(`[bridge] DEBUG: Data length:`, data.length);
+      }
+
       process.stdout.write(data);
       outputBuffer += data;
+
+      // 检查是否收到光标位置查询 (ESC[6n)
+      cursorQueryBuffer += data;
+      if (cursorQueryBuffer.includes('\x1b[6n')) {
+        // 发送假的光标位置响应 (ESC[1;1R 表示第1行第1列)
+        if (debugLogs) {
+          console.log(`[bridge] DEBUG: Detected cursor position query, sending response`);
+        }
+        child.write('\x1b[1;1R');
+        cursorQueryBuffer = "";
+      }
+
       if (outputBuffer.length > outputMaxBytes) {
         const trimmed = outputBuffer.slice(outputBuffer.length - outputMaxBytes);
         const removed = outputBuffer.length - trimmed.length;
@@ -403,10 +425,12 @@ async function main() {
 
   dispatcher.register({
     "im.message.receive_v1": async (data) => {
+      console.log("[bridge] DEBUG: Event handler triggered");
       if (debugLogs) {
         console.log("[bridge] event received:", JSON.stringify(data));
       }
       const openId = data?.sender?.sender_id?.open_id;
+      console.log(`[bridge] DEBUG: openId: ${openId}`);
       if (openId) lastSenderOpenId = openId;
       if (
         allowedOpenIds.length > 0 &&
@@ -415,18 +439,28 @@ async function main() {
         if (debugLogs) {
           console.log("[bridge] blocked sender:", openId || "(unknown)");
         }
+        console.log(`[bridge] DEBUG: Sender not in allowed list`);
         return;
       }
       const content = data?.message?.content;
-      if (!content) return;
+      console.log(`[bridge] DEBUG: content: ${content}`);
+      if (!content) {
+        console.log(`[bridge] DEBUG: No content, returning`);
+        return;
+      }
       let text = "";
       try {
         const parsed = JSON.parse(content);
         text = parsed.text || "";
-      } catch {
+        console.log(`[bridge] DEBUG: parsed text: "${text}"`);
+      } catch (err) {
+        console.log(`[bridge] DEBUG: JSON parse error: ${err.message}`);
         return;
       }
-      if (!text.trim()) return;
+      if (!text.trim()) {
+        console.log(`[bridge] DEBUG: Text is empty, returning`);
+        return;
+      }
       if (debugLogs) {
         console.log("[bridge] text:", text);
       }
@@ -438,11 +472,21 @@ async function main() {
         return;
       }
       if (mode === "tui") {
-        const isWin = process.platform === "win32";
-        const lineBreak = isWin ? "\r" : "\n";
-        child.write(
-          text.endsWith("\n") || text.endsWith("\r") ? text : `${text}${lineBreak}`
-        );
+        // 尝试使用 \r 作为换行符，因为终端通常使用 \r 表示Enter键
+        const lineBreak = "\r";
+        const inputToSend = text.endsWith("\n") || text.endsWith("\r") ? text : `${text}${lineBreak}`;
+
+        console.log(`[bridge] DEBUG: Sending input to Codex: "${text}"`);
+        console.log(`[bridge] DEBUG: Full input with line break:`, JSON.stringify(inputToSend));
+        console.log(`[bridge] DEBUG: Child process exists:`, !!child);
+
+        if (child) {
+          child.write(inputToSend);
+          console.log(`[bridge] DEBUG: Input sent to child process`);
+        } else {
+          console.error(`[bridge] DEBUG: Child process is null, cannot send input`);
+        }
+
         if (replyOnReceive) {
           await replyToUser(openId, replyText);
         }
